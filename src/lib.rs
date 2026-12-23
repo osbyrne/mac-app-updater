@@ -1,4 +1,6 @@
 //! macOS update routing and release verification, extracted from MacClean.
+mod swift;
+
 use semver::Version;
 use serde_json::{Value, json};
 use std::{
@@ -81,7 +83,12 @@ fn plist(app: &Path, key: &str) -> Result<String> {
 }
 
 fn version(raw: &str) -> Result<Version> {
-    Ok(Version::parse(raw.strip_prefix('v').unwrap_or(raw))?)
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    // Older macOS bundles (including MacUp) used a two-part short version.
+    if raw.matches('.').count() == 1 && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Ok(Version::parse(&format!("{raw}.0"))?);
+    }
+    Ok(Version::parse(raw)?)
 }
 
 #[derive(Debug)]
@@ -112,6 +119,15 @@ fn asset(data: &Value, repo: &str, pattern: &str) -> Result<Asset> {
     })
 }
 
+/// Fetch the complete metadata for clients that also display release notes.
+pub fn latest_release(repo: &str) -> Result<String> {
+    let api = format!("https://api.github.com/repos/{repo}/releases/latest");
+    run(
+        "/usr/bin/curl",
+        &["-q", "-fsSL", "--proto", "=https", "--max-time", "20", &api],
+    )
+}
+
 pub struct Updater<'a> {
     pub repo: &'a str,
     pub dmg_pattern: &'a str,
@@ -122,6 +138,16 @@ pub struct Updater<'a> {
 impl Updater<'_> {
     /// An install always rechecks the approved version against the live release.
     pub fn check(&self, install: Option<(&str, u32)>) -> Result<Value> {
+        self.resolve(install, None)
+    }
+
+    /// Revalidate an image downloaded by a client with its own progress and cancellation UI.
+    pub fn install_downloaded(&self, approved: &str, dmg: &Path) -> Result<()> {
+        self.resolve(Some((approved, std::process::id())), Some(dmg))?;
+        Ok(())
+    }
+
+    fn resolve(&self, install: Option<(&str, u32)>, downloaded: Option<&Path>) -> Result<Value> {
         let app = self.app.canonicalize()?;
         let current = plist(&app, "CFBundleShortVersionString")?;
         if app.starts_with("/nix/store") {
@@ -146,11 +172,7 @@ impl Updater<'_> {
             let managed = input.is_some() && (in_user_store || in_system_store);
             return Ok(json!({"channel":"nix","current":current,"input":input,"managed":managed}));
         }
-        let api = format!("https://api.github.com/repos/{}/releases/latest", self.repo);
-        let data: Value = serde_json::from_str(&run(
-            "/usr/bin/curl",
-            &["-fsSL", "--proto", "=https", "--max-time", "20", &api],
-        )?)?;
+        let data: Value = serde_json::from_str(&latest_release(self.repo)?)?;
         let latest = version(data["tag_name"].as_str().ok_or("No release tag")?)?;
         let newer = latest.cmp_precedence(&version(&current)?).is_gt();
         if newer {
@@ -159,7 +181,7 @@ impl Updater<'_> {
                 if approved != latest.to_string() || pid < 2 {
                     return Err("Release changed. Check again.".into());
                 }
-                stage(&app, &image, approved, pid)?;
+                stage(&app, &image, approved, pid, downloaded)?;
             }
         } else if install.is_some() {
             return Err("No newer release".into());
@@ -170,26 +192,37 @@ impl Updater<'_> {
     }
 }
 
-fn stage(app: &Path, image: &Asset, approved: &str, pid: u32) -> Result<()> {
+fn stage(
+    app: &Path,
+    image: &Asset,
+    approved: &str,
+    pid: u32,
+    downloaded: Option<&Path>,
+) -> Result<()> {
     let target = app.to_str().ok_or("Invalid path")?;
     let parent = app.parent().ok_or("Missing parent")?;
     let template = parent.join(".mac-update.XXXXXXXX");
     let dir = run("/usr/bin/mktemp", &["-d", template.to_str().unwrap()])?;
     let result = (|| -> Result<()> {
         let dmg = format!("{dir}/release.dmg");
-        run(
-            "/usr/bin/curl",
-            &[
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--max-time",
-                "600",
-                "-o",
-                &dmg,
-                &image.url,
-            ],
-        )?;
+        if let Some(source) = downloaded {
+            fs::copy(source, &dmg)?;
+        } else {
+            run(
+                "/usr/bin/curl",
+                &[
+                    "-q",
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--max-time",
+                    "600",
+                    "-o",
+                    &dmg,
+                    &image.url,
+                ],
+            )?;
+        }
         let hash = run("/usr/bin/shasum", &["-a", "256", &dmg])?;
         if hash.split_whitespace().next() != Some(&image.digest) {
             return Err("Release checksum mismatch".into());
@@ -314,6 +347,7 @@ mod tests {
     }
     #[test]
     fn release_precedence() {
+        assert_eq!(version("1.0").unwrap(), version("1.0.0").unwrap());
         assert!(version("v1.10.0").unwrap() > version("1.9.9").unwrap());
         assert!(version("1.0.0").unwrap() > version("1.0.0-beta.1").unwrap());
         assert!(version("../1.0.0").is_err());
