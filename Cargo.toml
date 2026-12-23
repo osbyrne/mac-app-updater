@@ -8,6 +8,9 @@ description = "GitHub release and Nix App Store updates for macOS apps"
 [dependencies]
 serde_json = "1"
 semver = "1"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast", "std"] }
+base64 = "0.22.1"
+sha2 = "0.10.9"
 
 [lib]
 crate-type = ["rlib", "cdylib"]

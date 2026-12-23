@@ -1,0 +1,13 @@
+name: Sign macOS releases
+description: Create detached Ed25519 signatures for the final DMG and ZIP files on a macOS runner
+inputs:
+  directory:
+    description: Directory containing the release files
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        RELEASE_DIRECTORY: ${{ inputs.directory }}
+      run: swift "$GITHUB_ACTION_PATH/sign.swift" "$RELEASE_DIRECTORY"

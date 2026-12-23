@@ -1,4 +1,5 @@
 //! macOS update routing and release verification, extracted from MacClean.
+mod signature;
 mod swift;
 
 use semver::Version;
@@ -102,12 +103,18 @@ fn asset(data: &Value, repo: &str, pattern: &str) -> Result<Asset> {
     let ver = version(tag)?;
     let name = pattern.replace("{version}", &ver.to_string());
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
-    let file = data["assets"]
-        .as_array()
-        .ok_or("Missing assets")?
+    let assets = data["assets"].as_array().ok_or("Missing assets")?;
+    let file = assets
         .iter()
         .find(|a| a["name"] == name && a["browser_download_url"] == url)
         .ok_or("Missing matching release image")?;
+    let signature_name = format!("{name}.sig");
+    let signature_url = format!("{url}.sig");
+    if !assets.iter().any(|a| {
+        a["name"] == signature_name && a["browser_download_url"] == signature_url && a["size"] == 64
+    }) {
+        return Err("Missing matching Ed25519 release signature".into());
+    }
     let digest = file["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
@@ -117,6 +124,28 @@ fn asset(data: &Value, repo: &str, pattern: &str) -> Result<Asset> {
         url,
         digest: digest.into(),
     })
+}
+
+impl Asset {
+    fn verify(&self, app: &Path, dmg: &Path) -> Result<()> {
+        let signature = Command::new("/usr/bin/curl")
+            .args([
+                "-q",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                "64",
+                &format!("{}.sig", self.url),
+            ])
+            .output()?;
+        if !signature.status.success() {
+            return Err("Failed to download the Ed25519 signature".into());
+        }
+        signature::verify(app, dmg, &self.digest, &signature.stdout)
+    }
 }
 
 /// Fetch the complete metadata for clients that also display release notes.
@@ -135,23 +164,56 @@ pub struct Updater<'a> {
     pub flake: &'a Path,
 }
 
+enum Operation<'a> {
+    Check,
+    Install {
+        version: &'a str,
+        pid: u32,
+        downloaded: Option<&'a Path>,
+    },
+    Verify {
+        version: &'a str,
+        image: &'a Path,
+    },
+}
+
 impl Updater<'_> {
     /// An install always rechecks the approved version against the live release.
     pub fn check(&self, install: Option<(&str, u32)>) -> Result<Value> {
-        self.resolve(install, None)
+        self.resolve(match install {
+            Some((version, pid)) => Operation::Install {
+                version,
+                pid,
+                downloaded: None,
+            },
+            None => Operation::Check,
+        })
     }
 
     /// Revalidate an image downloaded by a client with its own progress and cancellation UI.
     pub fn install_downloaded(&self, approved: &str, dmg: &Path) -> Result<()> {
-        self.resolve(Some((approved, std::process::id())), Some(dmg))?;
+        self.resolve(Operation::Install {
+            version: approved,
+            pid: std::process::id(),
+            downloaded: Some(dmg),
+        })?;
         Ok(())
     }
 
-    fn resolve(&self, install: Option<(&str, u32)>, downloaded: Option<&Path>) -> Result<Value> {
+    /// Authenticate a client download before opening a manual installer on read-only volumes.
+    pub fn verify_downloaded(&self, approved: &str, dmg: &Path) -> Result<()> {
+        self.resolve(Operation::Verify {
+            version: approved,
+            image: dmg,
+        })?;
+        Ok(())
+    }
+
+    fn resolve(&self, operation: Operation<'_>) -> Result<Value> {
         let app = self.app.canonicalize()?;
         let current = plist(&app, "CFBundleShortVersionString")?;
         if app.starts_with("/nix/store") {
-            if install.is_some() {
+            if !matches!(operation, Operation::Check) {
                 return Err("Use Nix to update this app".into());
             }
             let input = fs::read(self.flake.join("flake.lock"))
@@ -177,13 +239,23 @@ impl Updater<'_> {
         let newer = latest.cmp_precedence(&version(&current)?).is_gt();
         if newer {
             let image = asset(&data, self.repo, self.dmg_pattern)?;
-            if let Some((approved, pid)) = install {
-                if approved != latest.to_string() || pid < 2 {
-                    return Err("Release changed. Check again.".into());
+            let approved = latest.to_string();
+            match operation {
+                Operation::Check => {}
+                Operation::Verify {
+                    version,
+                    image: path,
+                } if version == approved => image.verify(&app, path)?,
+                Operation::Install {
+                    version,
+                    pid,
+                    downloaded,
+                } if version == approved && pid >= 2 => {
+                    stage(&app, &image, version, pid, downloaded)?;
                 }
-                stage(&app, &image, approved, pid, downloaded)?;
+                _ => return Err("Release changed. Check again.".into()),
             }
-        } else if install.is_some() {
+        } else if !matches!(operation, Operation::Check) {
             return Err("No newer release".into());
         }
         Ok(
@@ -223,10 +295,7 @@ fn stage(
                 ],
             )?;
         }
-        let hash = run("/usr/bin/shasum", &["-a", "256", &dmg])?;
-        if hash.split_whitespace().next() != Some(&image.digest) {
-            return Err("Release checksum mismatch".into());
-        }
+        image.verify(app, Path::new(&dmg))?;
         let mount = format!("{dir}/image");
         run(
             "/usr/bin/hdiutil",
@@ -264,30 +333,11 @@ fn stage(
         {
             return Err("Unexpected bundle identity or version".into());
         }
-        let signature = Command::new("/usr/bin/codesign")
-            .args(["-dv", "--verbose=4", target])
-            .output()?;
-        let details = String::from_utf8(signature.stderr)?;
-        let team = details
-            .lines()
-            .find_map(|s| s.strip_prefix("TeamIdentifier="))
-            .ok_or("Missing signing information")?;
-        let mut req = String::from(
-            "=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-        );
-        if team != "not set" {
-            if !team.bytes().all(|c| c.is_ascii_alphanumeric()) {
-                return Err("Invalid team".into());
-            }
-            req.push_str(&format!(" and certificate leaf[subject.OU] = \"{team}\""));
-        }
+        // A signed release may carry a new key for the next update.
+        signature::public_key(Path::new(&staged))?;
         run(
             "/usr/bin/codesign",
-            &["--verify", "--strict", "--deep", "-R", &req, &staged],
-        )?;
-        run(
-            "/usr/sbin/spctl",
-            &["--assess", "--type", "execute", &staged],
+            &["--verify", "--strict", "--deep", &staged],
         )?;
         Command::new("/bin/sh")
             .args([
@@ -340,7 +390,12 @@ mod tests {
     fn requires_exact_release_and_digest() {
         let pattern = "App-{version}.dmg";
         let mut data = json!({"tag_name":"v1.2.3","assets":[{"name":"App-1.2.3.dmg","browser_download_url":"https://github.com/example/app/releases/download/v1.2.3/App-1.2.3.dmg","digest":format!("sha256:{}","a".repeat(64))}]});
+        assert!(asset(&data, "example/app", pattern).is_err());
+        data["assets"].as_array_mut().unwrap().push(json!({"name":"App-1.2.3.dmg.sig","browser_download_url":"https://github.com/example/app/releases/download/v1.2.3/App-1.2.3.dmg.sig","size":64}));
         assert!(asset(&data, "example/app", pattern).is_ok());
+        data["assets"][1]["size"] = json!(65);
+        assert!(asset(&data, "example/app", pattern).is_err());
+        data["assets"][1]["size"] = json!(64);
         assert!(asset(&data, "other/app", pattern).is_err());
         data["assets"][0]["digest"] = Value::Null;
         assert!(asset(&data, "example/app", pattern).is_err());
